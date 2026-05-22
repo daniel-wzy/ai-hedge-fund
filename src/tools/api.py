@@ -690,6 +690,55 @@ def get_insider_trades(
 # Company news — yfinance
 # ---------------------------------------------------------------------------
 
+def _parse_iso_dt(value) -> datetime.datetime | None:
+    """Parse an ISO-8601 string (e.g. '2026-05-22T12:20:30Z') to an aware datetime."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _parse_news_item(item: dict) -> tuple[str, str, str, datetime.datetime] | None:
+    """Normalise one yfinance news item to (title, source, url, published_dt).
+
+    yfinance changed the Ticker.news schema around 0.2.5x. Both are supported:
+      - legacy flat:    providerPublishTime / title / publisher / link
+      - current nested: item['content'] with pubDate / provider / canonicalUrl
+
+    Returns None when the item lacks a usable title or timestamp.
+    """
+    content = item.get("content")
+    if isinstance(content, dict):
+        # current yfinance schema (>= ~0.2.5x): payload nested under 'content'
+        title = content.get("title") or ""
+        provider = content.get("provider")
+        source = provider.get("displayName", "") if isinstance(provider, dict) else ""
+        url = ""
+        for key in ("canonicalUrl", "clickThroughUrl"):
+            link = content.get(key)
+            if isinstance(link, dict) and link.get("url"):
+                url = link["url"]
+                break
+        if not url:
+            url = content.get("previewUrl", "") or ""
+        dt = _parse_iso_dt(content.get("pubDate") or content.get("displayTime"))
+    else:
+        # legacy flat schema
+        title = item.get("title") or ""
+        source = item.get("publisher", "") or ""
+        url = item.get("link", "") or ""
+        pub_ts = item.get("providerPublishTime")
+        dt = (
+            datetime.datetime.fromtimestamp(pub_ts, tz=datetime.timezone.utc)
+            if pub_ts else None
+        )
+    if not title or dt is None:
+        return None
+    return title, source, url, dt
+
+
 def get_company_news(
     ticker: str,
     end_date: str,
@@ -717,10 +766,10 @@ def get_company_news(
 
     articles: list[CompanyNews] = []
     for item in raw_news:
-        pub_ts = item.get("providerPublishTime")
-        if not pub_ts:
+        parsed = _parse_news_item(item)
+        if parsed is None:
             continue
-        dt = datetime.datetime.fromtimestamp(pub_ts, tz=datetime.timezone.utc)
+        title, source, url, dt = parsed
         date_only = dt.date().isoformat()
         if date_only > end_date:
             continue
@@ -728,11 +777,11 @@ def get_company_news(
             continue
         articles.append(CompanyNews(
             ticker=ticker,
-            title=item.get("title", ""),
+            title=title,
             author=None,
-            source=item.get("publisher", ""),
+            source=source,
             date=dt.isoformat(),
-            url=item.get("link", ""),
+            url=url,
             sentiment=None,
         ))
 
