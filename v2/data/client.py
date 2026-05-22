@@ -419,6 +419,51 @@ class FDClient:
     # News
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _parse_news_item(item: dict) -> tuple[str, str, str, datetime.datetime] | None:
+        """Normalise one yfinance news item to (title, source, url, published_dt).
+
+        yfinance changed the Ticker.news schema around 0.2.5x. Both are supported:
+          - legacy flat:    providerPublishTime / title / publisher / link
+          - current nested: item['content'] with pubDate / provider / canonicalUrl
+
+        Returns None when the item lacks a usable title or timestamp.
+        """
+        content = item.get("content")
+        if isinstance(content, dict):
+            # current yfinance schema (>= ~0.2.5x): payload nested under 'content'
+            title = content.get("title") or ""
+            provider = content.get("provider")
+            source = provider.get("displayName", "") if isinstance(provider, dict) else ""
+            url = ""
+            for key in ("canonicalUrl", "clickThroughUrl"):
+                link = content.get(key)
+                if isinstance(link, dict) and link.get("url"):
+                    url = link["url"]
+                    break
+            if not url:
+                url = content.get("previewUrl", "") or ""
+            raw_dt = content.get("pubDate") or content.get("displayTime")
+            dt = None
+            if isinstance(raw_dt, str):
+                try:
+                    dt = datetime.datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
+                except ValueError:
+                    dt = None
+        else:
+            # legacy flat schema
+            title = item.get("title") or ""
+            source = item.get("publisher", "") or ""
+            url = item.get("link", "") or ""
+            pub_ts = item.get("providerPublishTime")
+            dt = (
+                datetime.datetime.fromtimestamp(pub_ts, tz=datetime.timezone.utc)
+                if pub_ts else None
+            )
+        if not title or dt is None:
+            return None
+        return title, source, url, dt
+
     def get_news(
         self,
         ticker: str,
@@ -438,10 +483,10 @@ class FDClient:
 
         articles: list[CompanyNews] = []
         for item in raw_news:
-            pub_ts = item.get("providerPublishTime")
-            if not pub_ts:
+            parsed = self._parse_news_item(item)
+            if parsed is None:
                 continue
-            dt = datetime.datetime.fromtimestamp(pub_ts, tz=datetime.timezone.utc)
+            title, source, url, dt = parsed
             date_only = dt.date().isoformat()
             if date_only > end_date:
                 continue
@@ -449,10 +494,10 @@ class FDClient:
                 continue
             articles.append(CompanyNews(
                 ticker=ticker,
-                title=item.get("title", ""),
-                source=item.get("publisher", ""),
+                title=title,
+                source=source,
                 date=dt.isoformat(),
-                url=item.get("link"),
+                url=url,
             ))
 
         return articles[:limit]
